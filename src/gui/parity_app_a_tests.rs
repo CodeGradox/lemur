@@ -742,10 +742,15 @@ fn gone_threads_resume_their_claude() {
     rt.update(|s, _| s.show_space(("local".into(), path.clone())));
     frames(&mut rt, 20);
     assert!(!shows(&rt, &format!("row-local-{}", thread.session)));
+    rt.update(|s, _| {
+        s.panels.links.place_mut("local", &thread.session).add_by_hand("https://example.com/kept");
+    });
     click(&mut rt, &format!("gone-local-{}", thread.session));
     assert!(wait_for(&mut rt, 10.0, |s| kept(s).first().is_some_and(|t| t.session != thread.session)), "in a new terminal");
     assert!(typed(&rt, &resumed), "{resumed} never ran");
     let again = kept(&rt.state)[0].session.clone();
+    let links = &rt.state.panels.links.place_mut("local", &again).added;
+    assert_eq!(links.iter().map(|l| l.url.as_str()).collect::<Vec<_>>(), ["https://example.com/kept"], "its links go with it");
     assert!(refreshing(&mut rt, 10.0, |s| s.session_of(&key(&again)).is_some()));
     frames(&mut rt, 20);
     assert!(shows(&rt, &format!("row-local-{again}")) && !shows(&rt, &format!("gone-local-{again}")));
