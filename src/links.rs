@@ -1,12 +1,11 @@
-//! Links to Claude artifacts and GitHub pull requests that agents used or
-//! posted in a folder, or you did, and every other link you or they wrote,
-//! read from Claude Code's session logs on its host: `.claude/projects/<the
-//! folder, by another name>/`, subagents' logs too. Artifacts and pull
-//! requests count in agents' messages and tool calls and in what you typed;
-//! other links only in messages, as a tool call's are mostly in code or
-//! commands. A tool's results never count: they name artifacts nobody is
-//! working on as well, as the ones it lists. What's known of a pull request
-//! comes from `gh`.
+//! Each thread's links: the Claude artifacts and GitHub pull requests its
+//! agent used or posted, or you did, read from the log of its Claude Code
+//! conversation on its host (`.claude/projects/<a folder>/<the conversation's
+//! ID>.jsonl`), its subagents' logs too; and the links you added by hand.
+//! Artifacts and pull requests count in the agent's messages and tool calls
+//! and in what you typed. A tool's results never count: they name artifacts
+//! nobody is working on as well, as the ones it lists. What's known of a pull
+//! request comes from `gh`.
 
 use crate::config::Host;
 use crate::gh::{PullRequest, State};
@@ -14,11 +13,12 @@ use crate::remote::{Remote, sh_path};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::path::Path;
 
-/// A link found, an artifact's or any other: what the agent or you called
-/// it, if either did, and when it first came up, as the log has it (ISO
-/// 8601 in UTC, so its order is the time's).
+/// A link, an artifact's found in a log or one you added: what the agent or
+/// you called it, if either did, and when it first came up, as the log has
+/// it (ISO 8601 in UTC, so its order is the time's); none for one you added.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Artifact {
     pub url: String,
@@ -71,13 +71,15 @@ struct Given {
     at: u64,
 }
 
-/// A folder's links, the latest first; its pull requests, the ones still
-/// open first; the links taken off the list, which stay off though the logs
-/// still have them; and when its logs were last read, in seconds since the
-/// epoch.
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// A thread's links: the artifacts found, the latest first; those you added,
+/// the latest first; its pull requests, the ones still open first; the links
+/// taken off the list, which stay off though the logs still have them; and
+/// when its logs were last read, in seconds since the epoch.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Place {
     pub links: Vec<Artifact>,
+    #[serde(default)]
+    pub added: Vec<Artifact>,
     #[serde(default)]
     pub prs: Vec<PullRequest>,
     /// Pull requests agents linked to that `gh` hasn't told of yet.
@@ -89,18 +91,16 @@ pub struct Place {
     /// doesn't change these.
     #[serde(default)]
     names: BTreeMap<String, Given>,
-    /// Under a name of its own since every link is read: logs read before
-    /// for artifacts and pull requests alone are read whole once more.
-    #[serde(default, rename = "links_looked")]
+    #[serde(default)]
     pub looked: Option<u64>,
 }
 
 impl Place {
     /// Adds what the logs say: a link known already keeps its place, and
-    /// takes a title if it had none.
+    /// takes a title if it had none. One you added stays with those.
     pub fn add(&mut self, found: Vec<Artifact>) {
         for artifact in found {
-            if self.removed.contains(&artifact.url) {
+            if self.removed.contains(&artifact.url) || self.added.iter().any(|l| l.url == artifact.url) {
                 continue;
             }
             match self.links.iter_mut().find(|l| l.url == artifact.url) {
@@ -116,6 +116,18 @@ impl Place {
             }
         }
         self.links.sort_by(|a, b| b.at.cmp(&a.at));
+    }
+
+    /// Adds link `url` you gave, over those you added before, and brings it
+    /// back if it was taken off. False if it's listed already: it stays where
+    /// it is.
+    pub fn add_by_hand(&mut self, url: &str) -> bool {
+        self.removed.retain(|r| r != url);
+        let listed = self.links.iter().chain(&self.added).any(|l| l.url == url) || self.prs.iter().any(|pr| pr.url == url);
+        if !listed {
+            self.added.insert(0, Artifact { url: url.to_string(), title: None, at: String::new() });
+        }
+        !listed
     }
 
     /// Gives a link a name of yours at `now`; with none, it goes back to
@@ -136,6 +148,7 @@ impl Place {
     /// Takes a link off the list for good.
     pub fn remove(&mut self, url: &str) {
         self.links.retain(|l| l.url != url);
+        self.added.retain(|l| l.url != url);
         self.prs.retain(|pr| pr.url != url);
         self.names.remove(url);
         if !self.removed.iter().any(|r| r == url) {
@@ -204,7 +217,8 @@ impl Place {
     }
 }
 
-/// Every folder's links, by host and folder.
+/// Every thread's links, by host and the thread's address in herdr-core,
+/// which it never gives another.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Store(BTreeMap<String, Place>);
@@ -220,7 +234,8 @@ impl Store {
 
     /// Saves it, whole or not at all: it holds what was taken off the list.
     /// Another Lemur (the app, and one built here) may have saved since: what
-    /// that took off the list stays off, and folders only it knows stay.
+    /// that took off the list stays off, what it added stays, and threads
+    /// only it knows stay.
     pub fn save(&mut self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -230,6 +245,12 @@ impl Store {
                 Some(mine) => {
                     for url in &theirs.removed {
                         mine.remove(url);
+                    }
+                    for link in theirs.added {
+                        let known = mine.removed.contains(&link.url) || mine.added.iter().any(|l| l.url == link.url);
+                        if !known {
+                            mine.added.push(link);
+                        }
                     }
                     for (url, given) in theirs.names {
                         let newer = mine.names.get(&url).is_none_or(|m| given.at > m.at);
@@ -246,101 +267,90 @@ impl Store {
         crate::config::write_whole(path, &serde_json::to_string_pretty(self)?)
     }
 
-    pub fn place(&self, host: &str, path: &str) -> Option<&Place> {
-        self.0.get(&key(host, path))
+    pub fn place(&self, host: &str, thread: &str) -> Option<&Place> {
+        self.0.get(&key(host, thread))
     }
 
-    pub fn place_mut(&mut self, host: &str, path: &str) -> &mut Place {
-        self.0.entry(key(host, path)).or_default()
+    pub fn place_mut(&mut self, host: &str, thread: &str) -> &mut Place {
+        self.0.entry(key(host, thread)).or_default()
+    }
+
+    /// Thread `from` on `host` goes on as `to`, resumed in a terminal of its
+    /// own: its links go with it, unless `to` has some. They stay `from`'s
+    /// too, as another Lemur's saving would bring them back. True if they
+    /// went.
+    pub fn carry(&mut self, host: &str, from: &str, to: &str) -> bool {
+        let Some(place) = self.0.get(&key(host, from)).cloned() else { return false };
+        match self.0.entry(key(host, to)) {
+            Entry::Vacant(free) => {
+                free.insert(place);
+                true
+            }
+            Entry::Occupied(_) => false,
+        }
     }
 }
 
-fn key(host: &str, path: &str) -> String {
-    format!("{host}\n{path}")
+fn key(host: &str, thread: &str) -> String {
+    format!("{host}\n{thread}")
 }
 
-/// What a look at a folder finds.
+/// What a look at a thread finds.
 #[derive(Debug, Default, PartialEq)]
 pub struct Scan {
-    /// The artifacts, and the other links.
+    /// The artifacts.
     pub artifacts: Vec<Artifact>,
-    /// The GitHub repository of its `origin`, as `gh --repo` takes it.
+    /// The GitHub repository of its folder's `origin`, as `gh --repo` takes
+    /// it.
     pub repo: Option<String>,
     /// The branch checked out, unless it's the repository's default: that
     /// isn't any pull request's.
     pub branch: Option<String>,
-    /// The pull requests of `repo` agents linked to, by number.
+    /// The pull requests of `repo` the agent linked to, by number.
     pub prs: Vec<u64>,
 }
 
-/// What's in the logs of folder `path` on `host`, those written in the last
-/// `minutes` if given, and its repository and branch.
-pub fn scan(host: &Host, path: &str, minutes: Option<u64>) -> Result<Scan> {
-    parse(&Remote::new(host).run_whole(&script(path, minutes))?)
-}
-
-/// What Claude Code calls a folder's logs: its path with all but letters
-/// and digits made dashes.
-fn logs_folder(path: &str) -> String {
-    path.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
+/// What's in the logs of Claude Code conversation `conversation` on `host`,
+/// those written in the last `minutes` if given, and the repository and
+/// branch of folder `path`, where its thread runs.
+pub fn scan(host: &Host, path: &str, conversation: Option<&str>, minutes: Option<u64>) -> Result<Scan> {
+    parse(&Remote::new(host).run_whole(&script(path, conversation, minutes))?)
 }
 
 /// Prints the folder's repository and branch; then each artifact's and pull
-/// request's link in what agents wrote or you typed, as a Markdown link's
-/// text and link when it's an artifact's, and the time of each record with
-/// one after its links; then `@@said`, and the same of every link in agents'
-/// messages and what you typed; then `@@end`. Records with none print
-/// nothing: a time for each would pass what herdr-core keeps of the output
-/// at some 3 GB of logs. Claude Code keeps each part of an agent's message
-/// (its text, a tool call) a record of its own, and marks what you typed.
-fn script(path: &str, minutes: Option<u64>) -> String {
+/// request's link in what the agent of `conversation` wrote, its subagents
+/// too, or you typed, as a Markdown link's text and link when it's an
+/// artifact's, and the time of each record with one after its links; then
+/// `@@end`. Records with none print nothing: a time for each would pass what
+/// herdr-core keeps of the output at some 3 GB of logs. Claude Code keeps
+/// each part of an agent's message (its text, a tool call) a record of its
+/// own, and marks what you typed. Its log is in the folder named for where
+/// the conversation started, or the worktree it moved to: any will do, as
+/// the name is its ID. Without one, as in a shell, no log is read.
+fn script(path: &str, conversation: Option<&str>, minutes: Option<u64>) -> String {
     let recent = minutes.map_or(String::new(), |m| format!("-mmin -{m} "));
+    // Only an ID as Claude Code makes them goes in the script.
+    let logs = match conversation.filter(|id| crate::actions::is_uuid(id)) {
+        Some(id) => format!(
+            "d=\"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/projects\"\n\
+             [ -d \"$d\" ] && find \"$d\"/*/{id}.jsonl \"$d\"/*/{id}/subagents -type f -name '*.jsonl' {recent}\
+             -exec grep -hE '\"type\":\"assistant\"|{you}' {{}} + 2>/dev/null | \
+             grep -E 'claude\\.ai/|github\\.com/' | \
+             grep -oE '(\\[[^]\"\\\\]{{1,120}}\\]\\()?(https://)?claude\\.ai/(code/)?artifact/[A-Za-z0-9-]{{16,}}|https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+|\"timestamp\":\"[^\"]*\"'\n",
+            you = "\"origin\":\\{\"kind\":\"human\"\\}",
+        ),
+        None => String::new(),
+    };
     format!(
         "cd {dir} 2>/dev/null && {{\n\
          echo \"@@origin $(git remote get-url origin 2>/dev/null)\"\n\
          echo \"@@branch $(git symbolic-ref --short HEAD 2>/dev/null)\"\n\
          echo \"@@default $(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)\"\n\
          }}\n\
-         d=\"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/projects/{folder}\"\n\
-         [ -d \"$d\" ] && find \"$d\" -type f -name '*.jsonl' {recent}\
-         -exec grep -hE '\"type\":\"assistant\"|{you}' {{}} + | \
-         grep -E 'claude\\.ai/|github\\.com/' | \
-         grep -oE '(\\[[^]\"\\\\]{{1,120}}\\]\\()?(https://)?claude\\.ai/(code/)?artifact/[A-Za-z0-9-]{{16,}}|https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+|\"timestamp\":\"[^\"]*\"'\n\
-         echo @@said\n\
-         [ -d \"$d\" ] && find \"$d\" -type f -name '*.jsonl' {recent}\
-         -exec grep -hE '\"role\":\"assistant\",\"content\":\\[\\{{\"type\":\"text\"|{you}' {{}} + | \
-         grep -E 'https?://' | \
-         grep -oE '(\\[[^]\"\\\\]{{1,120}}\\]\\()?https?://[^][\"\\\\<>(){{}}|` ]+|\"timestamp\":\"[^\"]*\"'\n\
+         {logs}\
          echo @@end\n",
         dir = sh_path(path),
-        folder = logs_folder(path),
-        you = "\"origin\":\\{\"kind\":\"human\"\\}",
     )
-}
-
-/// A link in what was said, `[its text](link` or the link, unless what's
-/// before `@@said` has it: an artifact's, or a pull request of `repo`'s.
-fn said_link(line: &str, repo: Option<&str>) -> Option<Artifact> {
-    let (text, url) = match line.strip_prefix('[').and_then(|l| l.split_once("](")) {
-        Some((text, url)) => (Some(text), url),
-        None => (None, line),
-    };
-    // Where a sentence ends, or Markdown's emphasis, isn't the link's.
-    let url = url.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '*']);
-    let ours = |pr: &str| {
-        let (name, number) = pr.split_once("/pull/").unwrap_or_default();
-        repo.is_some_and(|r| r.eq_ignore_ascii_case(name)) && number.parse::<u64>().is_ok()
-    };
-    let somewhere = url.split_once("://").is_some_and(|(_, rest)| !rest.is_empty());
-    if !somewhere || is_artifact(url) || url.strip_prefix("https://github.com/").is_some_and(ours) {
-        return None;
-    }
-    let title = text
-        .map(|text| text.replace(['*', '`'], "").trim().to_string())
-        .filter(|text| !text.is_empty() && !text.contains("://"));
-    Some(Artifact { url: url.to_string(), title, at: String::new() })
 }
 
 /// Reads what `script` prints: no `@@end`, and it didn't get to finish.
@@ -354,8 +364,6 @@ fn parse(out: &str) -> Result<Scan> {
     let mut prs = vec![];
     // Those at the end of `found` still waiting for their record's time.
     let mut undated = 0;
-    // Past `@@said`: links in what was said.
-    let mut said = false;
     for line in lines.lines() {
         if let Some(remote) = line.strip_prefix("@@origin ") {
             repo = crate::gh::repo_of(remote);
@@ -363,13 +371,6 @@ fn parse(out: &str) -> Result<Scan> {
             branch = name;
         } else if let Some(name) = line.strip_prefix("@@default ") {
             default = name.strip_prefix("origin/").unwrap_or(name);
-        } else if line == "@@said" {
-            said = true;
-        } else if said && !line.starts_with("\"timestamp\":\"") {
-            if let Some(link) = said_link(line, repo.as_deref()) {
-                found.push(link);
-                undated += 1;
-            }
         } else if let Some(link) = line.strip_prefix("https://github.com/") {
             if let Some((name, number)) = link.split_once("/pull/")
                 && let Ok(number) = number.parse::<u64>()
@@ -425,10 +426,14 @@ fn parse(out: &str) -> Result<Scan> {
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
+    use std::path::PathBuf;
 
     const ONE: &str = "1hJWkh1hjNLMZjGxLk1zCD";
     const TWO: &str = "2VWjSVh3UGph6KPNmbpbzY";
     const UUID: &str = "3c294ca3-861d-415e-998a-101075a5e23c";
+    /// The conversation of the thread looked at, and another's.
+    const CONV: &str = "0fdfabeb-ca80-4916-a103-275bbb5e8614";
+    const OTHER: &str = "9b2d6f10-4c1e-4f3a-8e2b-5d7c9a0e1f23";
 
     fn link(id: &str, at: &str) -> Artifact {
         Artifact {
@@ -438,19 +443,28 @@ mod tests {
         }
     }
 
+    /// Where Claude Code keeps the log of conversation `id` in `config`, as
+    /// one started in the folder it calls `folder`.
+    fn log_of(config: &Path, folder: &str, id: &str) -> PathBuf {
+        let dir = config.join("projects").join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(format!("{id}.jsonl"))
+    }
+
     /// Runs the script on logs in `config`, as a host would.
-    fn scanned(config: &Path, path: &str, minutes: Option<u64>) -> Scan {
+    fn scanned(config: &Path, path: &str, conversation: Option<&str>, minutes: Option<u64>) -> Scan {
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(script(path, minutes))
+            .arg(script(path, conversation, minutes))
             .env("CLAUDE_CONFIG_DIR", config)
             .output()
             .unwrap();
         parse(&String::from_utf8_lossy(&out.stdout)).unwrap()
     }
 
-    fn run(config: &Path, path: &str, minutes: Option<u64>) -> Vec<Artifact> {
-        scanned(config, path, minutes).artifacts
+    /// The artifacts in the logs of conversation `CONV`.
+    fn run(config: &Path, minutes: Option<u64>) -> Vec<Artifact> {
+        scanned(config, "/srv/api", Some(CONV), minutes).artifacts
     }
 
     fn pr(number: u64, state: State) -> PullRequest {
@@ -460,14 +474,6 @@ mod tests {
             title: format!("number {number}"),
             state,
         }
-    }
-
-    #[test]
-    fn a_folders_logs_go_by_its_path_with_dashes() {
-        assert_eq!(
-            logs_folder("/Users/me/laft-web/.worktrees/a_b/web"),
-            "-Users-me-laft-web--worktrees-a-b-web"
-        );
     }
 
     /// A name you give stays whatever agents call the link later, goes with
@@ -496,34 +502,30 @@ mod tests {
         let dir = TempDir::new("links-names");
         let file = dir.join("links.json");
         let mut first = Store::default();
-        let of = |s: &mut Store| s.place_mut("agent", "/srv/api").rename(&url, "Mine", 20);
-        first
-            .place_mut("agent", "/srv/api")
-            .add(vec![link(ONE, "1")]);
+        let of = |s: &mut Store| s.place_mut("agent", "t1").rename(&url, "Mine", 20);
+        first.place_mut("agent", "t1").add(vec![link(ONE, "1")]);
         of(&mut first);
         first.save(&file).unwrap();
         let mut second = Store::load(&file);
         let place = |s: &Store, url: &str| {
-            let place = s.place("agent", "/srv/api").unwrap();
+            let place = s.place("agent", "t1").unwrap();
             let link = place.links.iter().find(|l| l.url == url).unwrap().clone();
             place.name_of(&link).to_string()
         };
         assert_eq!(place(&second, &url), "Mine", "kept in the file");
 
-        first
-            .place_mut("agent", "/srv/api")
-            .rename(&url, "Newer", 30);
+        first.place_mut("agent", "t1").rename(&url, "Newer", 30);
         first.save(&file).unwrap();
         second.save(&file).unwrap();
         assert_eq!(place(&Store::load(&file), &url), "Newer");
         // Put back to what it was, in the same second it was named.
         let mut third = Store::load(&file);
-        third.place_mut("agent", "/srv/api").rename(&url, "", 30);
+        third.place_mut("agent", "t1").rename(&url, "", 30);
         third.save(&file).unwrap();
         assert_eq!(place(&Store::load(&file), &url), ONE);
 
         let mut gone = Store::load(&file);
-        gone.place_mut("agent", "/srv/api").remove(&url);
+        gone.place_mut("agent", "t1").remove(&url);
         gone.save(&file).unwrap();
         assert!(
             !std::fs::read_to_string(&file)
@@ -539,41 +541,87 @@ mod tests {
         let dir = TempDir::new("links-two");
         let file = dir.join("links.json");
         let mut first = Store::default();
-        let place = first.place_mut("agent", "/srv/api");
+        let place = first.place_mut("agent", "t1");
         place.add(vec![link(ONE, "1"), link(TWO, "2")]);
         first.save(&file).unwrap();
         let mut second = Store::load(&file);
 
-        first
-            .place_mut("agent", "/srv/api")
-            .remove(&link(ONE, "").url);
-        first
-            .place_mut("agent", "/srv/web")
-            .add(vec![link(TWO, "3")]);
+        first.place_mut("agent", "t1").remove(&link(ONE, "").url);
+        first.place_mut("agent", "t2").add(vec![link(TWO, "3")]);
         first.save(&file).unwrap();
         second.save(&file).unwrap();
 
         let kept = Store::load(&file);
-        let api = kept.place("agent", "/srv/api").unwrap();
+        let api = kept.place("agent", "t1").unwrap();
         assert_eq!(api.links, [link(TWO, "2")]);
         assert!(api.removed.contains(&link(ONE, "").url));
-        assert!(
-            kept.place("agent", "/srv/web").is_some(),
-            "its folder stays"
-        );
+        assert!(kept.place("agent", "t2").is_some(), "its thread stays");
         assert_eq!(
-            second.place("agent", "/srv/api").unwrap().links,
+            second.place("agent", "t1").unwrap().links,
             [link(TWO, "2")],
             "the one that saved last shows it too"
         );
+    }
+
+    /// A link you add goes over those you added before, once; the logs having
+    /// it later don't list it again, and one taken off comes back once added.
+    /// What another Lemur added stays, whichever saves last, unless this one
+    /// took it off.
+    #[test]
+    fn links_you_add_list_by_themselves() {
+        let grafana = "https://grafana.example.com/d/abc";
+        let mut place = Place::default();
+        assert!(place.add_by_hand(grafana));
+        assert!(place.add_by_hand(&link(ONE, "").url));
+        let added = |p: &Place| p.added.iter().map(|l| l.url.clone()).collect::<Vec<_>>();
+        assert_eq!(added(&place), [link(ONE, "").url, grafana.to_string()], "the latest first");
+        assert!(!place.add_by_hand(grafana), "listed already");
+        assert_eq!(added(&place).len(), 2);
+
+        place.add(vec![link(ONE, "1"), link(TWO, "2")]);
+        assert_eq!(place.links, [link(TWO, "2")], "one you added stays with those");
+        assert!(!place.add_by_hand(&link(TWO, "").url), "found already");
+
+        place.remove(grafana);
+        assert_eq!(added(&place), [link(ONE, "").url]);
+        assert!(place.add_by_hand(grafana), "back once added");
+        assert_eq!(added(&place), [grafana.to_string(), link(ONE, "").url]);
+
+        let dir = TempDir::new("links-added");
+        let file = dir.join("links.json");
+        let mut first = Store::default();
+        first.place_mut("agent", "t1").add_by_hand("https://a.example.com");
+        first.save(&file).unwrap();
+        let mut second = Store::load(&file);
+        first.place_mut("agent", "t1").add_by_hand("https://b.example.com");
+        first.save(&file).unwrap();
+        second.place_mut("agent", "t1").remove("https://a.example.com");
+        second.save(&file).unwrap();
+        let kept = Store::load(&file);
+        let urls: Vec<&str> = kept.place("agent", "t1").unwrap().added.iter().map(|l| l.url.as_str()).collect();
+        assert_eq!(urls, ["https://b.example.com"], "the other's stays, and the one taken off stays off");
+    }
+
+    /// A thread resumed in a terminal of its own keeps its links; one that has
+    /// some keeps its own.
+    #[test]
+    fn a_resumed_thread_keeps_its_links() {
+        let mut store = Store::default();
+        store.place_mut("agent", "t1").add_by_hand("https://a.example.com");
+        store.place_mut("agent", "t3").add_by_hand("https://c.example.com");
+        assert!(store.carry("agent", "t1", "t2"));
+        assert!(!store.carry("agent", "t1", "t3"));
+        assert!(!store.carry("agent", "t9", "t4"));
+        let added = |t: &str| store.place("agent", t).map(|p| p.added[0].url.clone());
+        assert_eq!(added("t2").as_deref(), Some("https://a.example.com"));
+        assert_eq!(added("t3").as_deref(), Some("https://c.example.com"));
+        assert!(store.place("agent", "t4").is_none(), "nothing to carry");
     }
 
     /// Records with no link print nothing, not even their time.
     #[test]
     fn records_without_a_link_print_nothing() {
         let config = TempDir::new("artifact-quiet");
-        let logs = config.join("projects/-srv-api");
-        std::fs::create_dir_all(&logs).unwrap();
         let record = |text: String, at: &str| {
             format!("{{\"message\":\"{text}\",\"type\":\"assistant\",\"timestamp\":\"{at}\"}}")
         };
@@ -582,10 +630,10 @@ mod tests {
             record(format!("see https://claude.ai/artifact/{ONE}"), "T2"),
         ]
         .join("\n");
-        std::fs::write(logs.join("a.jsonl"), log + "\n").unwrap();
+        std::fs::write(log_of(&config, "-srv-api", CONV), log + "\n").unwrap();
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(script("/srv/api", None))
+            .arg(script("/srv/api", Some(CONV), None))
             .env("CLAUDE_CONFIG_DIR", &*config)
             .output()
             .unwrap();
@@ -610,14 +658,14 @@ mod tests {
         );
     }
 
-    /// As Claude Code writes them: what agents wrote counts, in messages
-    /// and tool calls and by subagents, not what people or tools did, nor
-    /// what only looks like a link.
+    /// As Claude Code writes them: what the thread's agent wrote counts, in
+    /// messages and tool calls and by subagents, not what people or tools
+    /// did, nor what only looks like a link, nor another conversation's,
+    /// though it ran in the same folder. The log is found by the
+    /// conversation's ID wherever it is.
     #[test]
-    fn links_are_read_from_what_agents_wrote() {
+    fn links_are_read_from_what_the_threads_agent_wrote() {
         let config = TempDir::new("artifact-logs");
-        let logs = config.join("projects/-srv-api");
-        std::fs::create_dir_all(logs.join("session/subagents")).unwrap();
         let record = |kind: &str, content: String, at: &str| {
             format!(
                 "{{\"parentUuid\":null,\"message\":{{\"role\":\"x\",\"content\":{content}}},\
@@ -650,7 +698,9 @@ mod tests {
             ),
         ]
         .join("\n");
-        std::fs::write(logs.join("session.jsonl"), log + "\n").unwrap();
+        std::fs::write(log_of(&config, "-srv-api", CONV), log + "\n").unwrap();
+        let subagents = config.join("projects/-srv-api").join(CONV).join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
         let tool_call = record(
             "assistant",
             format!(
@@ -658,10 +708,12 @@ mod tests {
             ),
             "2026-11-02T08:00:00.000Z",
         );
-        std::fs::write(logs.join("session/subagents/agent.jsonl"), tool_call + "\n").unwrap();
+        std::fs::write(subagents.join("agent.jsonl"), tool_call + "\n").unwrap();
+        let theirs = record("assistant", "\"https://claude.ai/artifact/AnotherThreadsArtifact1\"".into(), "2026-11-03T08:00:00.000Z");
+        std::fs::write(log_of(&config, "-srv-api", OTHER), theirs + "\n").unwrap();
 
         let mut place = Place::default();
-        place.add(run(&config, "/srv/api", None));
+        place.add(run(&config, None));
         let got: Vec<(&str, Option<&str>, &str)> = place
             .links
             .iter()
@@ -685,15 +737,20 @@ mod tests {
             ]
         );
 
-        assert!(run(&config, "/srv/other", None).is_empty(), "no such logs");
+        let elsewhere = scanned(&config, "/srv/web", Some(CONV), None).artifacts;
+        assert_eq!(elsewhere.len(), 3, "by its ID, wherever the thread runs");
+        assert_eq!(scanned(&config, "/srv/api", Some(OTHER), None).artifacts.len(), 1, "the other's own");
+        assert!(scanned(&config, "/srv/api", None, None).artifacts.is_empty(), "no conversation, no logs");
+        let ran = config.join("ran");
+        let odd = format!("x; touch {}", ran.display());
+        assert!(scanned(&config, "/srv/api", Some(&odd), None).artifacts.is_empty());
+        assert!(!ran.exists(), "only an ID goes in the script");
     }
 
-    /// Every link in what an agent said and what you typed counts, as
-    /// Claude Code writes them; another link in a tool call, a tool's result
-    /// or the agent's thinking doesn't. Artifacts and this repository's pull
-    /// requests count as before, in what you typed too.
+    /// Artifacts and this repository's pull requests count, in what the agent
+    /// wrote and what you typed; no other link does, said or typed.
     #[test]
-    fn every_link_said_or_typed_counts() {
+    fn only_artifacts_and_pull_requests_count() {
         let config = TempDir::new("said-links");
         let dir = config.join("api");
         std::fs::create_dir(&dir).unwrap();
@@ -701,8 +758,6 @@ mod tests {
         git(&["init", "-q", "-b", "main"]);
         git(&["remote", "add", "origin", "git@github.com:owner/api.git"]);
         let path = dir.to_string_lossy().into_owned();
-        let logs = config.join("projects").join(logs_folder(&path));
-        std::fs::create_dir_all(&logs).unwrap();
         let agent = |content: String, at: &str| {
             format!(
                 "{{\"parentUuid\":null,\"message\":{{\"model\":\"m\",\"id\":\"x\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{content}]}},\
@@ -725,40 +780,22 @@ mod tests {
                 ),
                 "T2",
             ),
-            agent("{\"type\":\"thinking\",\"thinking\":\"maybe https://thought.example.com\"}".into(), "T3"),
             user(
                 "\"Look at https://linear.app/laft/issue/DEV-1, https://github.com/owner/api/pull/7 and https://github.com/zed-industries/zed/pull/1\"",
                 "T4",
                 ",\"origin\":{\"kind\":\"human\"}",
             ),
-            user(
-                "[{\"tool_use_id\":\"t\",\"type\":\"tool_result\",\"content\":\"https://from.a.tool.example.com/x\"}]",
-                "T5",
-                ",\"toolUseResult\":{}",
-            ),
-            user("\"https://not.typed.example.com/x\"", "T6", ""),
         ]
         .join("\n");
-        std::fs::write(logs.join("session.jsonl"), log + "\n").unwrap();
+        std::fs::write(log_of(&config, "-api", CONV), log + "\n").unwrap();
 
-        let scan = scanned(&config, &path, None);
+        let scan = scanned(&config, &path, Some(CONV), None);
         assert_eq!(scan.prs, [7], "this repository's");
         let mut got: Vec<(&str, Option<&str>, &str)> =
             scan.artifacts.iter().map(|a| (a.url.as_str(), a.title.as_deref(), a.at.as_str())).collect();
         got.sort();
         let (one, two) = (format!("https://claude.ai/artifact/{ONE}"), format!("https://claude.ai/artifact/{TWO}"));
-        assert_eq!(
-            got,
-            [
-                (one.as_str(), None, "T1"),
-                (two.as_str(), None, "T2"),
-                ("https://docs.example.com/guide/", Some("the docs"), "T1"),
-                ("https://example.com/a?b=1&c=2", None, "T1"),
-                ("https://github.com/zed-industries/zed/pull/1", None, "T4"),
-                ("https://linear.app/laft/issue/DEV-1", None, "T4"),
-                ("https://localhost:3000/x", None, "T1"),
-            ]
-        );
+        assert_eq!(got, [(one.as_str(), None, "T1"), (two.as_str(), None, "T2")]);
         let named = |url: &str| Artifact { url: url.into(), title: None, at: String::new() }.name().to_string();
         assert_eq!(named("https://docs.example.com/guide/"), "docs.example.com/guide");
         assert_eq!(named(&one), ONE, "an artifact by its id");
@@ -786,9 +823,7 @@ mod tests {
     #[test]
     fn only_logs_written_lately_are_read_again() {
         let config = TempDir::new("artifact-recent");
-        let logs = config.join("projects/-srv-api");
-        std::fs::create_dir_all(&logs).unwrap();
-        let log = logs.join("old.jsonl");
+        let log = log_of(&config, "-srv-api", CONV);
         std::fs::write(
             &log,
             format!(
@@ -796,7 +831,7 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(run(&config, "/srv/api", Some(5)).len(), 1, "just written");
+        assert_eq!(run(&config, Some(5)).len(), 1, "just written");
         let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         std::fs::File::options()
             .write(true)
@@ -804,8 +839,8 @@ mod tests {
             .unwrap()
             .set_modified(long_ago)
             .unwrap();
-        assert!(run(&config, "/srv/api", Some(5)).is_empty());
-        assert_eq!(run(&config, "/srv/api", None).len(), 1, "the first look");
+        assert!(run(&config, Some(5)).is_empty());
+        assert_eq!(run(&config, None).len(), 1, "the first look");
     }
 
     #[test]
@@ -815,7 +850,7 @@ mod tests {
     }
 
     /// A folder's repository and branch come from git, and the pull requests
-    /// agents linked to from the logs, only that repository's: an agent
+    /// the agent linked to from the logs, only that repository's: an agent
     /// mentioning another project's isn't working on it.
     #[test]
     fn a_folders_repository_and_pull_requests_are_read() {
@@ -826,29 +861,28 @@ mod tests {
         git(&["init", "-q", "-b", "main"]);
         git(&["commit", "-q", "--allow-empty", "-m", "init"]);
         let path = dir.to_string_lossy().into_owned();
-        let logs = config.join("projects").join(logs_folder(&path));
-        std::fs::create_dir_all(&logs).unwrap();
         std::fs::write(
-            logs.join("a.jsonl"),
+            log_of(&config, "-my-repo", CONV),
             "{\"text\":\"See https://github.com/Owner/Api/pull/12/files and [#3](https://github.com/owner/api/pull/3), not https://github.com/zed-industries/zed/pull/38639\",\"type\":\"assistant\",\"timestamp\":\"t\"}\n\
              {\"text\":\"Nor one a person pasted: https://github.com/owner/api/pull/4\",\"type\":\"user\",\"timestamp\":\"t\"}\n\
              {\"text\":\"https://github.com/owner/api/pull/12 again\",\"type\":\"assistant\",\"timestamp\":\"t\"}\n",
         )
         .unwrap();
+        let scan = |config: &Path| scanned(config, &path, Some(CONV), None);
 
-        let no_remote = scanned(&config, &path, None);
+        let no_remote = scan(&config);
         assert_eq!(no_remote.repo, None);
         assert_eq!(no_remote.prs, [] as [u64; 0], "no repository to be of");
         assert_eq!(no_remote.branch, None, "main, the usual default");
 
         git(&["remote", "add", "origin", "git@github.com:owner/api.git"]);
-        let on_main = scanned(&config, &path, None);
+        let on_main = scan(&config);
         assert_eq!(on_main.repo.as_deref(), Some("owner/api"));
         assert_eq!(on_main.prs, [3, 12]);
         assert_eq!(on_main.branch, None);
 
         git(&["checkout", "-q", "-b", "fix/thing"]);
-        let on_branch = scanned(&config, &path, None);
+        let on_branch = scan(&config);
         assert_eq!(on_branch.branch.as_deref(), Some("fix/thing"));
 
         // A repository whose default isn't main or master says so.
@@ -859,12 +893,12 @@ mod tests {
             "refs/remotes/origin/trunk",
         ]);
         git(&["checkout", "-q", "-b", "trunk"]);
-        assert_eq!(scanned(&config, &path, None).branch, None);
+        assert_eq!(scan(&config).branch, None);
         git(&["checkout", "-q", "main"]);
-        let main_here = scanned(&config, &path, None);
+        let main_here = scan(&config);
         assert_eq!(main_here.branch.as_deref(), Some("main"));
 
-        let gone = scanned(&config, &config.join("gone").to_string_lossy(), None);
+        let gone = scanned(&config, &config.join("gone").to_string_lossy(), None, None);
         assert_eq!(gone, Scan::default());
     }
 
@@ -928,15 +962,15 @@ mod tests {
         let dir = TempDir::new("artifact-store");
         let file = dir.join("more/artifacts.json");
         let mut store = Store::default();
-        let place = store.place_mut("agent", "/srv/api");
+        let place = store.place_mut("agent", "t1");
         place.add(vec![link(ONE, "a"), link(TWO, "b")]);
         place.remove(&format!("https://claude.ai/artifact/{ONE}"));
         place.looked = Some(600);
         store.save(&file).unwrap();
 
         let mut back = Store::load(&file);
-        assert!(back.place("agent", "/srv/other").is_none());
-        let place = back.place_mut("agent", "/srv/api");
+        assert!(back.place("agent", "t2").is_none());
+        let place = back.place_mut("agent", "t1");
         assert_eq!(place.links, [link(TWO, "b")]);
         assert_eq!(place.minutes(1200), Some(15));
         assert_eq!(Place::default().minutes(1200), None);
@@ -949,26 +983,27 @@ mod tests {
                 .is_none()
         );
 
-        // What pull requests' fields came after still reads.
+        // What came after the links still reads without them.
         std::fs::write(
             &file,
             format!(
-                "{{\"agent\\n/srv/api\":{{\"links\":[{{\"url\":\"https://claude.ai/artifact/{ONE}\",\"title\":null,\"at\":\"a\"}}]}}}}"
+                "{{\"agent\\nt1\":{{\"links\":[{{\"url\":\"https://claude.ai/artifact/{ONE}\",\"title\":null,\"at\":\"a\"}}]}}}}"
             ),
         )
         .unwrap();
         let old = Store::load(&file);
-        let place = old.place("agent", "/srv/api").unwrap();
+        let place = old.place("agent", "t1").unwrap();
         assert_eq!(place.links.len(), 1);
         assert!(place.prs.is_empty());
+        assert!(place.added.is_empty());
 
         let mut with_prs = Store::default();
         with_prs
-            .place_mut("agent", "/srv/api")
+            .place_mut("agent", "t1")
             .add_prs(vec![pr(5, State::Draft)], &[]);
         with_prs.save(&file).unwrap();
         let back = Store::load(&file);
-        let told = &back.place("agent", "/srv/api").unwrap().prs;
+        let told = &back.place("agent", "t1").unwrap().prs;
         assert_eq!(*told, [pr(5, State::Draft)]);
     }
 }

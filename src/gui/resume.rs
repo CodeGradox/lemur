@@ -140,12 +140,13 @@ impl Lemur {
                     this.resuming
                         .remove(&(thread.host.clone(), thread.session.clone()));
                     match result {
-                        // It goes on in a terminal of its own.
+                        // It goes on in a terminal of its own, with its links.
                         Ok(session) => {
                             this.forget_threads(
                                 &thread.host,
                                 std::slice::from_ref(&thread.session),
                                                 );
+                            this.panels.links.carry(&thread.host, &thread.session, &session);
                             let again = ClaudeThread { session, ..thread };
                             this.keep_thread(again.clone());
                             resumed.push(again);

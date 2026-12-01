@@ -172,7 +172,7 @@ pub fn sidebar_foot(s: &Lemur, k: &Kit) -> Vec<El> {
     meter::meters(s, k)
 }
 
-/// A host, a folder there, and what it's called: where the Changes and Links panels are.
+/// A host, a folder there, and what it's called: where the Changes panel is.
 pub type Place = (crate::config::Host, String, String);
 
 /// Whether `place` is folder `on`, by its host and path; with None, no place.
